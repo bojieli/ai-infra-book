@@ -363,19 +363,19 @@ When the number of micro-batches doubles to 16, the completion times for 1F1B, i
 
 > **Case: why can HSDP replace the pipeline?** Pipeline parallelism's main role is to partition memory by layer: each card holds the parameters and activations of only a few layers, and so never has to hold the whole model. If the data-parallel dimension already provides the same headroom through sharding, PP can be dropped and the bubble disappears with it. China Telecom's Xing 4 trains a 285B MoE on 1,024 Ascend NPUs (sequence length 262,144 tokens, a global batch of 16 sequences, with TP=4, EP=64, and CP=32 fixed) and compares three layouts: 1F1B with PP=4 at 36.4 s per step, interleaved ($v=2$) at 34.2 s, and HSDP with PP=1 at 31.8 s.[^xing4-hsdp]
 
-Check the batch first. The table's mbs is the micro-batch size, so the number of gradient-accumulation steps is $\mathrm{GAS}=16/(\mathrm{DP}\times\mathrm{mbs})$. The 1F1B row has DP=2 and mbs=8, giving GAS=1; the interleaved row DP=2 and mbs=4, giving GAS=2; the HSDP row DP=8 and mbs=2, giving GAS=1. All three come out integral, and all fit the 16 sequences.
+Start with the batch. The table's mbs is the micro-batch size, so the number of gradient-accumulation steps is $\mathrm{GAS}=16/(\mathrm{DP}\times\mathrm{mbs})$. The 1F1B row has DP=2 and mbs=8, giving GAS=1; the interleaved row DP=2 and mbs=4, giving GAS=2; the HSDP row DP=8 and mbs=2, giving GAS=1. All three come out integral, and each fits exactly 16 sequences.
 
-Next, the bubble. The report illustrates with $p=4$ stages and $m=8$ micro-batches, for which the 1F1B bubble occupies
+The bubble follows directly from the schedule. The report illustrates with $p=4$ stages and $m=8$ micro-batches, for which the 1F1B bubble occupies
 
 $$
 \frac{p-1}{m+p-1}=\frac{3}{11}\approx27.3\%
 $$
 
-of the step. Dividing the same bubble by useful work gives $(p-1)/m=3/8=37.5\%$. Interleaving extends $m$ to $v\,m=16$ and drops the bubble to $(p-1)/(vm+p-1)=3/19\approx15.8\%$, but it still carries one more drain than 1F1B at $m=16$, which matches the conclusion earlier in this section: interleaving's gain is bounded by $v$. Removing the pipeline removes this factor along with it.
+of the step. Divided by useful work, the same bubble is $(p-1)/m=3/8=37.5\%$. Interleaving extends $m$ to $v\,m=16$ and drops the bubble to $(p-1)/(vm+p-1)=3/19\approx15.8\%$, but it still carries one more drain than 1F1B at $m=16$, which matches the conclusion earlier in this section: interleaving's gain is bounded by $v$. Removing the pipeline removes this factor along with it.
 
-HSDP also differs from the FSDP of Section 10.2.1 in two ways. First, it runs AllGather and ReduceScatter directly on each parameter tensor instead of first copying several parameters into one flat buffer as PyTorch FSDP does: the copy-out sits on the critical path and the next layer's computation waits for it, so when intra-supernode bandwidth is ample, dropping that copy is worth more than fusing collectives. Second, while computing the backward pass of layer $i$ it simultaneously runs the ReduceScatter of layer $i+1$, the AllGather of layer $i-1$, and the cross-supernode AllReduce, and defers cross-supernode synchronization to the end of the backward pass. ReduceScatter writes directly into a preallocated contiguous gradient buffer, so the fused AllReduce needs no further packing.
+HSDP also differs from the FSDP of Section 10.2.1 in two ways. First, it runs AllGather and ReduceScatter directly on each parameter tensor instead of first copying several parameters into one flat buffer as PyTorch FSDP does: the copy-out step sits on the critical path and the next layer's computation waits for it, so when intra-supernode bandwidth is ample, dropping that copy is worth more than fusing collectives. Second, while computing the backward pass of layer $i$ it simultaneously runs the ReduceScatter of layer $i+1$, the AllGather of layer $i-1$, and the cross-supernode AllReduce, and defers cross-supernode synchronization to the end of the backward pass. ReduceScatter writes directly into a preallocated contiguous gradient buffer, so the fused AllReduce needs no further packing.
 
-Sharding and traffic follow directly. Take one $4096\times2048$ gate-projection matrix: its weights are 16 MiB in BF16 and its gradients 32 MiB in FP32; shard it across $s=2$ ranks inside a supernode and replicate it across $r=4$ supernodes, for 8 ranks in all. Each rank holds a resident weight of $16/2=8$ MiB and a resident gradient shard of $32/2=16$ MiB. In a ring collective each rank sends $(g-1)/g$ of the payload: two weight gathers, one for the forward and one for the backward, 8 MiB each, followed by a ReduceScatter of 16 MiB, giving 32 MiB inside the supernode. After gradient accumulation, one cross-replica AllReduce of this rank's 16 MiB gradient shard sends $2\times\tfrac34\times16=24$ MiB. The same method applied to every matrix tensor gives the parameter traffic per step; it falls as $s$ grows and rises as $r$ grows.[^xing4-hsdp]
+Sharding and traffic can be computed directly. Take one $4096\times2048$ gate-projection matrix: its weights are 16 MiB in BF16 and its gradients 32 MiB in FP32; shard it across $s=2$ ranks inside a supernode and replicate it across $r=4$ supernodes, for 8 ranks in all. Each rank holds a resident weight of $16/2=8$ MiB and a resident gradient shard of $32/2=16$ MiB. In a ring collective each rank sends $(g-1)/g$ of the payload: two weight gathers, one for the forward and one for the backward, 8 MiB each, followed by a ReduceScatter of 16 MiB, giving 32 MiB inside the supernode. After gradient accumulation, one cross-replica AllReduce of this rank's 16 MiB gradient shard sends $2\times\tfrac34\times16=24$ MiB. The same method applied to every matrix tensor gives the parameter traffic per step; it falls as $s$ grows and rises as $r$ grows.[^xing4-hsdp]
 
 
 ### 10.3.3 Backward Dependency, Gradient Bucketing, and Communication Overlap
@@ -564,21 +564,21 @@ Once a slow card is detected, there are three responses: waiting, reallocation, 
 
 > **Case: how host delay amplifies with card count.** In pretraining the 285B model, Xing 4 pins training threads to cores and moves selected background services and movable interrupt handling out of the CPU pool used for training. With both enabled, throughput rises 1–2% on a 512-card cluster and 5–10% on an 8,192-card cluster.[^xing4-host]
 
-The straggler model of the previous section describes continuous variation in each card's computation time. This is a different situation. At one synchronization point, a rank's critical thread loses its CPU to another task on the host and arrives a fixed time $\delta$ late. The probability of this on any one rank is small, but if a single rank is late the whole group waits, so the fraction of affected synchronization points is
+The straggler model of the previous section describes continuous variation in each card's computation time. The situation here is different. At one synchronization point, a rank's critical thread loses its CPU to another task on the host and arrives a fixed time $\delta$ late. The probability of this on any one rank is small, but if a single rank is late the whole group waits, so the fraction of affected synchronization points is
 
 $$
 P(\text{someone late})=1-(1-p)^N.
 $$
 
-Taking $p=10^{-4}$ and $\delta=1$ ms: at 512 cards $P=4.99\%$, and at 8,192 cards $P=55.9\%$. A per-card event with probability one in ten thousand becomes more than half of all synchronization points waiting on someone at eight thousand cards.
+Substituting $p=10^{-4}$ and $\delta=1$ ms: at 512 cards $P=4.99\%$, and at 8,192 cards $P=55.9\%$. A per-card event with probability one in ten thousand becomes more than half of all synchronization points waiting on someone at eight thousand cards.
 
-Reverse the question: to hold the system-wide affected fraction at or below 1%, how small must the per-card probability be? Setting $1-(1-p)^N\le0.01$ gives
+Reverse the question: to hold the system-wide affected fraction at or below 1%, how small must the per-card probability become? Setting $1-(1-p)^N\le0.01$ gives
 
 $$
 p\le 1-0.99^{1/N}.
 $$
 
-At 512 cards this requires $p\le1.96\times10^{-5}$; at 8,192 cards, $p\le1.23\times10^{-6}$. The larger $N$ is, the tighter the constraint on a single rank, tightening roughly as $1/N$: a 16-fold increase in cards requires a 16-fold reduction in the allowed per-card probability. Pinning restricts the CPUs a training thread may run on, and core isolation moves system services and movable interrupts off the training CPU pool; both lower $p$, so the larger the cluster, the more throughput the same reduction in $p$ buys.[^xing4-host]
+At 512 cards this requires $p\le1.96\times10^{-5}$; at 8,192 cards, $p\le1.23\times10^{-6}$. The larger $N$ is, the tighter the constraint on a single rank, tightening roughly as $1/N$: a 16-fold increase in cards requires a 16-fold reduction in the allowed per-card probability. Pinning restricts the CPUs a training thread may run on, and core isolation moves system services and movable interrupts off the training CPU pool; both lower $p$, so the smaller $p$ becomes and the larger the cluster, the greater the throughput gain.[^xing4-host]
 
 
 Besides hardware failures, there is another kind of event requiring a checkpoint rollback: the loss spike from Section 10.1.2. A loss spike does not damage hardware, but is handled the same way — discarding the current parameters and returning to the last snapshot — and it affects the save period the same way as a hardware failure. Treating loss-spike-induced rollback as a shock affecting the entire job simultaneously, occurring on average once every $1/\lambda_{\mathrm{spike}}$, the first-order model from the previous section is corrected to
