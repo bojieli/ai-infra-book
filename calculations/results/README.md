@@ -1484,6 +1484,12 @@ SM 占用率、延迟隐藏与 MMA 指令数：
 - [straggler-max-sigma-2pct](straggler-max-sigma-2pct.md)
 - [straggler-max-sigma-5pct](straggler-max-sigma-5pct.md)
 
+V4.1 生产推理系统练习（DeepInfer）：
+
+- [dspark-verification-book](dspark-verification-book.md)（期望接受长度、验证几个最合算、公开表格与并发转折点，第 8 章推测解码）
+- [swa-replay-bounds-book](swa-replay-bounds-book.md)（保留后缀下限、状态占用、可复用前缀、重算节省，第 8 章 KV 重算）
+
+
 MoE 容量因子：填充与丢弃：
 
 - [moe-capacity-book](moe-capacity-book.md)
