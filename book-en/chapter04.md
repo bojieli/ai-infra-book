@@ -741,6 +741,31 @@ The next change in Ascend 950 targets exactly this outer interface: it adds a di
 
 950's low precision can also be understood through the same workload lens: at the same frequency, FP8-class matrix computation runs at twice the rate of FP16, and MXFP4 at four times. For a fixed matrix $F$, the computation service time is successively $F/P$, $F/(2P)$, $F/(4P)$; but the two FP32 score-and-probability handoffs remain the same size as before. Only when the handoff path, format, or layout changes at the same time does the interface workload actually decrease. Matrix, vector, and the CV pathway must evolve together to turn local acceleration into a gain for the entire attention block.
 
+**Design case: matrix throughput is plentiful, so why reduce the number of layers?** Ascend 910C's Cube matrix compute is strong, while Vector compute and HBM bandwidth are comparatively constrained. Xing 4 adjusts the model structure accordingly: it makes the network wider and shallower, reducing the per-layer repetition of normalization, routing, indexing and scheduling so that more work is folded into large matrix multiplications, and then uses sparse attention and cross-layer index reuse to cut memory traffic and indexing work.[^xing4-arch]
+
+Both candidates use hidden size 4096, with 256 routed experts and one shared expert per layer, and both count their first two layers as Dense. The routed-expert portion differs as follows:
+
+| Item | 60 layers | 45 layers |
+|---|---:|---:|
+| MoE layers $L_m$ | 58 | 43 |
+| Expert intermediate $d_{ff}$ | 1536 | 2048 |
+| Routed experts per token $k$ | 6 | 8 |
+| Routed expert parameters | 280.2B | 277.0B |
+| Routed expert matrix work per token | 13.14 GFLOPs | 17.31 GFLOPs |
+
+Each expert holds three FFN matrices, so the routed expert parameter count and the per-token matrix work are
+
+$$
+P_{\mathrm{routed}}=3L_m E h d_{ff},\qquad
+F_{\mathrm{routed}}=6L_m k h d_{ff},
+$$
+
+where $E=256$, $h=4096$, and one multiply-add counts as two operations. The two configurations differ by about 1% in routed expert parameters, so their required weight capacity is nearly the same, yet the 45-layer configuration performs about 32% more expert matrix work per token. At the same time it has one quarter fewer layers, so the per-layer repetition of normalization, routing and scheduling shrinks. The expert intermediate dimension grows by a third, and with balanced routing the tokens each expert receives grow with $k$ from 6 to 8, giving matrix shapes that use the Cube better. This trades more expert matrix computation for less layer-to-layer sequential work. The result is TPOT down to 0.90 of baseline, decode throughput up to 1.11, and training throughput about 10% higher for the 45-layer configuration.[^xing4-arch]
+
+Indices can also be reused across layers. The 45-layer configuration builds a full index at layers 0 and 1 and then refreshes every four layers, at layers 5, 9, …, 41, with the rest reusing it. Full index builds therefore drop from 45, once per layer, to $2+40/4=12$, a reduction of about 73%. MLA compresses the KV at each position, DSA shrinks the set of KV states that each attention pass reads, and IndexShare saves the work of reselecting that set over and over: the three cut storage, access volume, and indexing work in turn.[^xing4-arch]
+
+This trade-off extends the resource-balance analysis of the earlier sections to model design: with Vector constrained, reduce the per-layer repeated non-matrix work; with HBM constrained, cut the bytes accessed; with Cube headroom left, enlarge the matrix work. Chapter 8's block-wise speculative decoding uses those margins in another direction: it generates and verifying several candidate tokens in parallel so that repeated per-token calls become larger matrix computations.
+
 ### 4.6.3 Apple: how large unified memory converts into model execution capability
 
 Apple's CPU, GPU, and independent Neural Engine share unified memory. Unified memory eliminates data copying between processors, and it also lets locally run models use a larger memory pool. Below, we first calculate the model size unified memory can hold, then calculate how much data must be read to generate one token.
@@ -1109,6 +1134,8 @@ This example saves about 7.88 million per year, below the 20 million fixed inves
 [^apple-generations]: [Apple M3 official architecture introduction](https://github.com/bojieli/ai-infra-book/blob/main/references/outline-checks/2026-09-07/systems-cases/apple-m3-evolution.md), [M4 official release notes](https://github.com/bojieli/ai-infra-book/blob/main/research/ch04-architecture-evolution-2026-09-10/sources/apple-m4-2024.md), and [M4 Mac mini specifications](https://github.com/bojieli/ai-infra-book/blob/main/calculations/research/hardware-apple-closure/apple-m4-mini-specs.md).
 
 [^ascend-history]: [DaVinci architecture paper](https://github.com/bojieli/ai-infra-book/blob/main/references/files/specs/ascend-davinci.pdf), §3.1–3.4; [Ascend C Guide](https://github.com/bojieli/ai-infra-book/blob/main/references/files/specs/ascend-c-guide.pdf), Chapter 4 on coupled versus separated architectures; [CloudMatrix384 v2](https://github.com/bojieli/ai-infra-book/blob/main/references/files/papers/cloudmatrix384-v2.pdf), §3.3.1, §4.2.2.
+
+[^xing4-arch]: [Xing 4 technical report](https://github.com/bojieli/ai-infra-book/blob/main/references/files/papers/xing4-telechat.pdf) (arXiv:2611.22115v2), §2.1 and §2.3, Tables 3–4, and Figure 1. Parameter counts, per-token matrix work, and index-build counts are computed in the [fixed inputs](https://github.com/bojieli/ai-infra-book/blob/main/calculations/scenarios/xing4-training.json), the [script](https://github.com/bojieli/ai-infra-book/blob/main/calculations/xing4_training.py), and the [results](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/xing4-training-book.md); the first two layers of both candidates are counted as Dense, and each routed expert is counted as three FFN matrices.
 
 [^evolution-quant]: [Quantitative computation program and notes for architecture evolution](https://github.com/bojieli/ai-infra-book/blob/main/calculations/research/architecture-evolution-quantitative/README.md), [item-by-item computed results](https://github.com/bojieli/ai-infra-book/blob/main/calculations/research/architecture-evolution-quantitative/result.json). Parameters are taken from the [hardware input table](https://github.com/bojieli/ai-infra-book/blob/main/calculations/configs/hardware.json); the 3090 is supplemented from Table 9 of the [official GA102 whitepaper](https://github.com/bojieli/ai-infra-book/blob/main/calculations/research/architecture-evolution-quantitative/sources/nvidia-ampere-ga102.pdf); the full model configurations and tensor inventory follow this book's calculations.
 

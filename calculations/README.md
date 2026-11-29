@@ -1080,6 +1080,7 @@ JSON分列端到端传输、同PN的MAC尝试、预约、DATA接收和MAC反馈�
 
 - [给定模型、容量与期限选择TP和实例](results/parallel-choice-book.md)
 - [专家分离的dispatch、计算与combine偏斜](results/ep-skew-book.md)
+- [Xing 4 练习：批量、1F1B 气泡、HSDP 分组与主机延迟](results/xing4-training-book.md)：`python3 calculations/xing4_training.py`，由表 7 的 DP 与 micro-batch 大小推算 GAS，计算 1F1B 气泡的两种口径、HSDP 在给定张量上的常驻状态与环形发送量，比较深宽两种拓扑的路由专家参数量与激活矩阵工作，统计跨层索引构建次数，并给出主机延迟随 rank 数放大的关系。所有量都由场景文件的给定输入算出。
 - [1024卡训练：超节点、出口、并行候选与恢复](results/supernode-scaling-book.md)
 - [256卡 decode：超节点大小、ROM 权重与 SRAM 容量门](results/supernode-inference-book.md)：`python3 calculations/supernode_inference.py`，V4.1 Flash 在 8/64/128/256 卡超节点上的每卡吞吐、跨服务器 EP 对照，OpenTallas c7093ba 的 ROM 晶圆分析点，以及 Engram 表放主机内存、HBM 或 ROM 的容量与查表延迟。
 

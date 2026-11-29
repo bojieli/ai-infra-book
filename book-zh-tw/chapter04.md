@@ -809,6 +809,32 @@ RTX PRO 6000 與 RTX 5090 頻寬同為 1,792 GB/s，工作站卡的主要增量�
 
 950 的低精度也可以沿同一工作量理解：同頻 FP8 類矩陣計算速率為 FP16 的兩倍，MXFP4 為四倍。對固定矩陣 $F$，計算服務時間依次為 $F/P$、$F/(2P)$、$F/(4P)$；但 FP32 分數與機率的兩次交接仍是原來的大小。只有同時改變交接路徑、格式或佈局，介面工作才會下降。矩陣、向量和 CV 通路一起演進，才能把區域性加速變成整段注意力的收益。
 
+**設計案例：矩陣算力充足，為什麼還要減少層數？** 昇騰 910C 的 Cube 矩陣計算能力強，Vector 計算與 HBM 頻寬則相對受限。Xing 4 因此調整模型結構：把網路做得更寬更淺，減少逐層重複的歸一化、路由、索引與排程，讓更多工作併入較大的矩陣乘法；再用稀疏注意力和跨層索引複用降低訪存與索引開銷。[^xing4-arch]
+
+Xing 4 對比過兩種候選，兩者的 hidden size 都是 4096，每層都是 256 個路由專家加一個共享專家，前兩層都計作 Dense 層，路由專家部分的差別如下：
+
+| 專案 | 60 層設定 | 45 層設定 |
+|---|---:|---:|
+| MoE 層數 $L_m$ | 58 | 43 |
+| 專家中間維 $d_{ff}$ | 1536 | 2048 |
+| 每 token 選中路由專家數 $k$ | 6 | 8 |
+| 路由專家參數量 | 280.2B | 277.0B |
+| 每 token 路由專家矩陣計算量 | 13.14 GFLOPs | 17.31 GFLOPs |
+
+每個專家含三個 FFN 矩陣，因此路由專家的參數量與每 token 的矩陣計算量分別為
+
+$$
+P_{\mathrm{routed}}=3L_m E h d_{ff},\qquad
+F_{\mathrm{routed}}=6L_m k h d_{ff},
+$$
+
+其中 $E=256$、$h=4096$，一次乘加算作兩次運算。兩者的路由專家參數量只差約 1%，所需權重容量基本相同，45 層設定的每 token 專家矩陣工作卻多出約 32%。作為交換，它的層數少了四分之一，逐層重複的歸一化、路由與排程隨之減少；專家中間維擴大三分之一，路由均衡時每個專家收到的 token 數也隨 $k$ 從 6 增到 8 而增加三分之一，矩陣形狀更規整，Cube 的利用率也隨之提高。也就是說，這裡用更多的專家矩陣工作，換更少的層間序列工作。結果是 45 層設定的 TPOT 降為基線的 0.90，decode 吞吐提高到 1.11，訓練吞吐約提高 10%。[^xing4-arch]
+
+索引同樣可以跨層複用。45 層設定在第 0、1 層各建一次完整索引，此後每四層重新整理一次，即在第 5、9、……、41 層重建，其餘層沿用。完整索引的構建次數因此從逐層各一次的 45 次降為 $2+40/4=12$ 次，減少約 73%。MLA 壓縮每個位置的 KV，DSA 縮小每次注意力存取的 KV 集合，IndexShare 則省去反覆重選這個集合的工作，三者依次減少儲存量、存取量和索引工作。[^xing4-arch]
+
+這組取捨把前文的資源配比分析延伸到模型設計：Vector 受限就減少逐層重複的非矩陣工作，HBM 受限就減少要存取的資料量，Cube 還有餘量就放大矩陣工作。第 8 章的塊式推測解碼從另一個方向利用這些餘量：一輪並行生成並驗證多個候選 token，把逐 token 的多次呼叫合併成較大的矩陣計算。
+
+
 ### 4.6.3 Apple：大容量統一記憶體，如何換算為模型執行能力
 
 Apple 的 CPU、GPU 和獨立 Neural Engine 共享統一記憶體。統一記憶體省去了處理器之間的資料複製，也讓本地執行的模型能使用較大的記憶體池。下面先計算統一記憶體能夠容納的模型，再計算生成一個 token 需要讀取的資料量。
@@ -1191,6 +1217,8 @@ $$
 [^apple-generations]: [Apple M3 官方架構介紹](https://github.com/bojieli/ai-infra-book/blob/main/references/outline-checks/2026-09-07/systems-cases/apple-m3-evolution.md)、[M4 官方釋出說明](https://github.com/bojieli/ai-infra-book/blob/main/research/ch04-architecture-evolution-2026-09-10/sources/apple-m4-2024.md)與 [M4 Mac mini 規格](https://github.com/bojieli/ai-infra-book/blob/main/calculations/research/hardware-apple-closure/apple-m4-mini-specs.md)。
 
 [^ascend-history]: [DaVinci 架構論文](https://github.com/bojieli/ai-infra-book/blob/main/references/files/specs/ascend-davinci.pdf)，§3.1—3.4；[Ascend C 指南](https://github.com/bojieli/ai-infra-book/blob/main/references/files/specs/ascend-c-guide.pdf)，第 4 章耦合與分離架構；[CloudMatrix384 v2](https://github.com/bojieli/ai-infra-book/blob/main/references/files/papers/cloudmatrix384-v2.pdf)，§3.3.1、§4.2.2。
+
+[^xing4-arch]: [Xing 4 技術報告](https://github.com/bojieli/ai-infra-book/blob/main/references/files/papers/xing4-telechat.pdf)（arXiv:2611.22115v2）§2、§2.3 表 3—4 與圖 1。參數量、每 token 矩陣工作與索引構建次數的復算見[固定輸入](https://github.com/bojieli/ai-infra-book/blob/main/calculations/scenarios/xing4-training.json)、[計算指令碼](https://github.com/bojieli/ai-infra-book/blob/main/calculations/xing4_training.py)與[復算結果](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/xing4-training-book.md)；兩種候選的前兩層按 Dense 計，每個路由專家按三個 FFN 矩陣計。
 
 [^evolution-quant]: [架構演進量化計算程式與說明](https://github.com/bojieli/ai-infra-book/blob/main/calculations/research/architecture-evolution-quantitative/README.md)、[逐項計算結果](https://github.com/bojieli/ai-infra-book/blob/main/calculations/research/architecture-evolution-quantitative/result.json)。參數讀取[硬體輸入表](https://github.com/bojieli/ai-infra-book/blob/main/calculations/configs/hardware.json)，3090 補充自 [GA102 官方白皮書](https://github.com/bojieli/ai-infra-book/blob/main/calculations/research/architecture-evolution-quantitative/sources/nvidia-ampere-ga102.pdf)表 9；完整模型設定與張量清單沿用本書 calculations。
 

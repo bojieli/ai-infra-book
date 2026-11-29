@@ -278,6 +278,8 @@ $$
 
 分片、重計算和卸載分別改變儲存量、計算量和傳輸量。把這些辦法組合成完整系統時，還要確定它們作用於哪些卡和通訊組。第 6、7 章的並行方法在訓練中劃分不同的資料和計算：TP 切分層內矩陣，PP 劃分層，DP 劃分樣本，EP 劃分專家。第 6.1.4 節的一覽表還包括 SP 與 CP：前者讓逐 token 運算子的活化值沿序列分片，通常複用張量並行組；後者把同一條長序列的注意力上下文分到多張卡，保留跨位置的依賴。這些並行方法延續第 5 章「分塊—安排輸入—匯合結果」的方法，訓練再沿相同計算圖逆向傳播梯度。先確定每份參數由誰更新，再沿前向和反向的依賴關係安排收集、交換與歸約，就能同時得到每卡容量和各介面流量。
 
+分片組放在哪些卡上，也要按拓撲決定。FSDP 的分片組若隨叢集擴大到上千張卡，每個模組前的 AllGather 與反向後的 ReduceScatter 都要跨過超節點邊界，而這類細粒度集合通訊最依賴頻寬和延遲；分片數繼續增大，每卡常駐狀態按 $1/d$ 下降，節省的視訊記憶體卻越來越少。**混合分片資料並行**（Hybrid Sharded Data Parallel，HSDP）把資料並行組拆成兩層：在超節點內分片，跨超節點複製。頻繁的參數收集和梯度分片只走超節點內的高頻寬互聯，跨超節點的只剩每步一次、按分片計的梯度 AllReduce。第 10.3.2 節末的案例說明，這樣省出的視訊記憶體還可以用來取消流水線。
+
 三種容量最佳化可以用同一組問題比較。
 
 | 方法 | 減少的視訊記憶體佔用 | 增加的工作 | 決定收益的時間關係 |
@@ -406,6 +408,23 @@ $$
 *圖 10-24：四種流水線排程在八個與十六個 micro-batch 下的完成時間，以及八個 micro-batch 時各排程最大的單階段活化值與收發緩衝峰值。四種排程使用相同的前向 10 ms、反向 20 ms、邊界傳輸 1 ms、參數更新 1 ms 條件。*
 
 micro-batch 翻倍到 16 個時，1F1B、交錯式、零氣泡與 DualPipe 的完成時間分別為 599、538、523、558 ms，排序不變。壓縮氣泡是否值得，取決於節省的氣泡時間與新增代價的相對大小。$m$ 增大時，氣泡比例 $(p-1)/m$ 本身就在下降——16 個 micro-batch 時 1F1B 的氣泡佔比已從 37.5% 降到 18.8%，拆細帶來的相對收益隨之縮小，而交錯式增加的通訊次數、零氣泡增加的活化值駐留、DualPipe 增加的參數量都不隨 $m$ 縮小。第 10.3.3 節的鏈路爭用給出另一條邊界：交錯式每個 micro-batch 多出的四次跨界傳輸，在鏈路已被梯度歸約佔滿時會直接延長關鍵路徑。容量緊張時，選擇的順序反過來：先按第 10.2.4 節排除峰值不可行的排程，再比較完成時間。
+
+> **案例：HSDP 為何能替代流水線？** 流水並行的主要作用是按層劃分視訊記憶體：每張卡只儲存幾層的參數與活化，因而不必容納整個模型。如果資料並行維度已經透過分片提供同樣的餘量，PP 就可以去掉，氣泡也隨之消失。中國電信 Xing 4 在 1,024 張昇騰 NPU 上訓練 285B MoE（序列 262,144 token，全域 batch 16 條序列，TP=4、EP=64、CP=32 固定），對比三種佈局：PP=4 的 1F1B 每步 36.4 s，交錯式（$v=2$）34.2 s，PP=1 的 HSDP 31.8 s。[^xing4-hsdp]
+
+先看批次。三種佈局給出的 micro-batch 大小 mbs 分別為 8、4、2，梯度累積步數為 $\mathrm{GAS}=16/(\mathrm{DP}\times\mathrm{mbs})$：1F1B 的 DP=2、mbs=8，得 GAS=1；交錯式的 DP=2、mbs=4，得 GAS=2；HSDP 的 DP=8、mbs=2，得 GAS=1。三者都是整數，也都恰好容納 16 條序列。
+
+氣泡則可以直接從排程算出。取 $p=4$ 個階段、$m=8$ 個 micro-batch，1F1B 的氣泡佔整步的
+
+$$
+\frac{p-1}{m+p-1}=\frac{3}{11}\approx27.3\%.
+$$
+
+若除以有效工作，同一份氣泡是 $(p-1)/m=3/8=37.5\%$。交錯式把 $m$ 擴為 $v\,m=16$，氣泡降到 $(p-1)/(vm+p-1)=3/19\approx15.8\%$，但與 $m=16$ 的 1F1B 相比仍多一次排空，正對應本節前文的結論——交錯式的收益受 $v$ 約束。取消流水，這一項也隨之消失。
+
+HSDP 在實作上還有兩處與第 10.2.1 節的 FSDP 不同。其一，逐個參數張量直接執行 AllGather 與 ReduceScatter，不像 PyTorch FSDP 那樣先把多個參數拷入一塊扁平緩衝區，通訊後再拷回各自的參數位置。後一次複製在關鍵路徑上，下一層計算要等它完成，超節點內頻寬足夠時，省去這次複製帶來的收益超過合併集合通訊。其二，反向計算第 $i$ 層時同時進行第 $i+1$ 層的 ReduceScatter、第 $i-1$ 層的 AllGather 和跨超節點的 AllReduce，並把跨超節點同步推遲到反向結束；ReduceScatter 直接寫入預先分配的連續梯度緩衝區，融合後的 AllReduce 無須再打包。
+
+分片與通訊量可以直接算。取一個 $4096\times2048$ 的門投影矩陣，權重按 BF16 計 16 MiB，梯度按 FP32 計 32 MiB；超節點內分片 $s=2$、跨超節點副本 $r=4$，共 8 個 rank。每 rank 常駐權重 $16/2=8$ MiB，常駐梯度分片 $32/2=16$ MiB。環形集合通訊中每 rank 傳送 $(g-1)/g$ 的載荷：前向與反向各收集一次權重，各發 8 MiB，反向後 ReduceScatter 發 16 MiB，超節點內合計 32 MiB；梯度累積結束後對本 rank 的 16 MiB 梯度分片做一次跨副本 AllReduce，發 $2\times\tfrac34\times16=24$ MiB。同樣的演算法用到全部矩陣張量上，就得到每步的參數通訊量；它隨 $s$ 增大而下降，隨 $r$ 增大而上升。[^xing4-hsdp]
+
 
 ### 10.3.3 反向依賴、梯度分桶與通訊重疊
 
@@ -615,6 +634,23 @@ $N$ 個獨立正態樣本最大值的期望為 $\mu$ 加上若干倍 $\sigma$：
 
 發現慢卡以後有三種回應：等待、重分配和驅逐。**等待**：本步按慢卡時間結束。一張慢到 $\mu+3\sigma$ 的卡讓其餘各卡多等的時間，取決於其餘 $N-1$ 張卡的最大值本來有多大：$\sigma=2\%$ 時，8 卡多等約 $1.65\sigma$（1.72 s），48 卡多等約 $0.78\sigma$（0.81 s），1024 卡時其餘卡的最大值本身已超過 $\mu+3\sigma$，多等的時間為零。**重分配**：把慢卡的工作均勻攤給其餘 $N-1$ 張卡，均值變為 $\mu N/(N-1)$。仍取 $\sigma=2\%$、不計遷移成本，48 卡每步約 56.2 s，8 卡升到約 61.6 s，都高於同一 $\sigma$ 下等待的期望步時間 55.1 s 與 54.3 s：攤派讓每張卡多做 $1/(N-1)$ 的工作，這份增量超過了一張慢卡帶來的等待，卡越少差距越大。**驅逐**：把慢卡移出作業，從上一個 checkpoint 重啟，代價為期望丟失工作 $\tau/2$ 加恢復時間 $r$。這裡取比設計案例的 1800 s 更短的儲存間隔 $\tau=600$ s，$r=120$ s，代價為 420 s，按 48 卡方案每步 52.8 s 計約為八步。一次 $\mu+3\sigma$ 的抖動只損失幾秒，只有慢卡持續多步時驅逐才值得。實際叢集中確實存在慢卡：MegaScale 報告約 0.5% 的機器明顯變慢；第 10.4.4 節的 Meta 叢集統計則給出作業規模與中斷的關係——1024 卡作業的平均無故障時間為 7.9 小時，8 卡作業為 47.7 天。[^straggler]
 
+> **案例：主機延遲怎樣隨卡數放大？** Xing 4 在 285B 模型預訓練中給訓練執行緒綁核，並把選定的後臺服務與可遷移的中斷處理移出訓練用的 CPU 池。兩項一起啟用後，512 卡叢集的吞吐提高 1–2%，8,192 卡叢集提高 5–10%。[^xing4-host]
+
+上一節的掉隊者模型描述每張卡計算時間的連續波動，這裡的情形不同：同步時某個 rank 的關鍵執行緒被主機上的其他任務佔用了 CPU，遲來一段固定時間 $\delta$。一個 rank 發生這種事件的機率很小，但只要有一個人遲到，整組都要等他，因此受影響的同步點比例是
+
+$$
+P(\text{有人遲到})=1-(1-p)^N.
+$$
+
+給定 $p=10^{-4}$、$\delta=1$ ms，分別代入兩種規模：512 卡時 $P=4.99\%$，8,192 卡時 $P=55.9\%$。單卡萬分之一的偶發事件，在八千卡上會導致超過一半的同步點上出現等待。
+
+反過來問：要讓系統層面受影響的比例不超過 1%，單卡機率應降到多少？令 $1-(1-p)^N\le0.01$，解出
+
+$$
+p\le 1-0.99^{1/N}.
+$$
+
+512 卡要求 $p\le1.96\times10^{-5}$，8,192 卡要求 $p\le1.23\times10^{-6}$。$N$ 越大，對單卡的約束越嚴，且大致按 $1/N$ 收緊；卡數擴大 16 倍，允許的單卡機率要縮小 16 倍。綁核限制訓練執行緒可以執行的 CPU，核隔離把系統服務與可遷移中斷移出訓練 CPU 池，兩者都在降低 $p$；$p$ 降得越多，叢集規模越大，吞吐收益越明顯。[^xing4-host]
 除硬體故障外，還有一種事件需要回滾 checkpoint：第 10.1.2 節的損失尖峰。損失尖峰不損壞硬體，處理方式卻相同，都是丟棄當前參數、回到上一份快照，對儲存週期的影響也與硬體故障相同。把損失尖峰導致的回滾看作整個作業同時受到的衝擊，平均每隔 $1/\lambda_{\mathrm{spike}}$ 發生一次，上一節的一階模型修正為
 
 $$
@@ -920,6 +956,10 @@ $$
 [^rl-interrupt]: 總成本與故障原因見 [MiMo-V2.6 技術報告](https://github.com/bojieli/ai-infra-book/blob/main/references/files/papers/mimo-v26-tech-report.pdf) §4.1、§5.5。逐次時間、費率與回滾公告見[歸檔日誌](https://github.com/bojieli/ai-infra-book/blob/main/references/files/documents/mimo-v26-rl-run-log/README.md)，計算過程見[案例筆記](https://github.com/bojieli/ai-infra-book/blob/main/case-studies/mimo-v26-rl-interruptions.md)與[復算記錄](https://github.com/bojieli/ai-infra-book/blob/main/references/files/documents/mimo-v26-rl-run-log/recalculated.json)。金額由日誌事件區間乘看板固定費率估算，不是報告單列的故障賬單；區間內的重做、檢測和等待未單獨拆分，也未扣除可能複用的取樣結果。
 
 [^straggler]: [掉隊者最大值模型（σ 為均值的 2%）](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/straggler-max-sigma-2pct.md)與[（σ 為均值的 5%）](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/straggler-max-sigma-5pct.md)。約 0.5% 的機器明顯變慢見 [MegaScale](https://github.com/bojieli/ai-infra-book/blob/main/references/text/megascale.txt)；1024 卡作業平均無故障 7.9 小時、8 卡作業 47.7 天見 [Meta 叢集可靠性論文](https://github.com/bojieli/ai-infra-book/blob/main/references/text/meta-cluster-reliability.txt)，儲存週期部分的每卡故障率即由 1024 卡的 7.9 小時折算。每卡計算時間的標準差與損失尖峰迴滾間隔為本例取值；最大值期望按階次統計的數值積分求得，未模擬相關性、週期性抖動或持續性慢卡。
+
+[^xing4-hsdp]: [Xing 4 技術報告](https://github.com/bojieli/ai-infra-book/blob/main/references/files/papers/xing4-telechat.pdf)（arXiv:2611.22115v2）§3.1 表 7 給出三種佈局與 36.4／34.2／31.8 s 步時間，表下注明 mbs 為 micro-batch 大小，全域 batch 為 16；1F1B 與交錯式的氣泡公式見 [Megatron-LM 論文](https://github.com/bojieli/ai-infra-book/blob/main/references/text/megatron-scale.txt)。批次計算、1F1B 氣泡與張量分組通訊量的復算見[固定輸入](https://github.com/bojieli/ai-infra-book/blob/main/calculations/scenarios/xing4-training.json)、[計算指令碼](https://github.com/bojieli/ai-infra-book/blob/main/calculations/xing4_training.py)與[復算結果](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/xing4-training-book.md)；張量例給定 $4096\times2048$ 門投影矩陣、BF16 權重、FP32 梯度、$s=2$、$r=4$，算出的是分組與通訊量，不是任一真實訓練步的通訊時間。
+
+[^xing4-host]: [Xing 4 技術報告](https://github.com/bojieli/ai-infra-book/blob/main/references/files/papers/xing4-telechat.pdf) §5.1–5.2、圖 5-3 與表 5-1 給出綁核與核隔離的設定和 512／8,192 卡的吞吐收益。$1-(1-p)^N$ 與 $1-0.99^{1/N}$ 的復算見[復算結果](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/xing4-training-book.md)；$p=10^{-4}$、$\delta=1$ ms 為給定輸入。
 
 [^state]: [官方參數與 Adam／ZeRO 狀態復算](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/training-state-book.md)；[FP32 梯度變體](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/training-state-fp32-gradient.md)。本章使用規定的五項狀態表示，其他最佳化器與低精度狀態需另算。
 

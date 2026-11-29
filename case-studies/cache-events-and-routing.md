@@ -1,6 +1,6 @@
 # 缓存事件与路由判断
 
-第 9.5 节的扩写与实验依据，核对日期 2026-09-08。沿用[缓存取回案例](cache-tiers-and-routing.md)的 Qwen3-8B 前缀，只增加一个问题：路由器看到的缓存位置，是否仍能兑现为节省的时间？[归档与读取范围](../references/framework-history/2026-09-08/cache-events/README.md)分别记录固定源码、集成指南和发布元数据；本轮未运行推理服务。
+第 9.5 节的扩写与实验依据，核对日期 2026-09-08。沿用[缓存取回案例](cache-tiers-and-routing.md)的 Qwen3-8B 前缀，只增加一个问题：路由器看到的缓存位置，是否仍能转化为节省的时间？[归档与读取范围](../references/framework-history/2026-09-08/cache-events/README.md)分别记录固定源码、集成指南和发布元数据；本轮未运行推理服务。
 
 ## 从框架保存状态到路由器使用状态
 
