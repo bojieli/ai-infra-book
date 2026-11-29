@@ -490,6 +490,18 @@ dispatch 與 combine 這兩次通訊由通訊庫實作。NCCL 提供通用的集
 
 復算本節時，可先保持總分派數不變，只改變專家分佈；再固定分佈，改變共享出口和 dispatch 精度；最後在跟蹤記錄中改變一個來源或專家的就緒時間。前三項由配套計算直接重現，最後一項要在執行時間線中觀察等待如何傳播。這樣才能區分流量 skew、計算 skew 和單純晚到造成的等待，不會把所有慢通訊都歸咎於網路頻寬不足。[^ep-calc]
 
+### 9.4.4 案例：V4.1 生產部署的專家並行度與負載均衡
+
+DeepSeek V4.1 的生產推理系統把視覺編碼、prefill、decode 分成三個獨立的服務池，各自決定用多少張卡來分工；注意力部分不做切分，按資料並行複製多份，複製份數與專家並行度相同。第 9.2 節已經說明 prefill 和 decode 的工作量不同；這裡進一步看到，兩者連「每個專家該分到多少張卡上」的要求都正好相反。
+
+Decode 每一步只為批內的 $B$ 條請求各生成一個 token，時間主要花在把專家權重從視訊記憶體讀進來。設路由專家的權重共 $W$，專家並行度為 $E$，每張卡只儲存其中的 $W/E$；每走一步，卡上的專家權重至少要讀一遍，所以每步要搬的位元組數隨 $E$ 增大而減小，讀一個位元組所做的計算則隨之增加。$E$ 大到一定程度，decode 就從「來不及讀權重」變成「算力不夠用」，瓶頸從記憶體頻寬換到算力。因此 decode 把 $E$ 取到硬體允許的最大值，V4.1 的 decode 用 EP64–128。Prefill 一次要處理成千上萬個新 token，每個專家都分到很多 token，一份權重被大量計算反覆使用，讀權重的時間佔比很小；這時再提高 $E$，只是把同一批 token 拆給更多的卡，卡與卡之間來回傳送 token 的流量增加了，專家忙閒不均的問題反而更突出。因此 prefill 取視訊記憶體放得下的最小 $E$，V4.1 的 prefill 用 EP2–8。
+
+這兩種並行方式要不要用，同樣是測出來的。張量並行每層都要在卡間來回彙總結果，通訊開銷高；只要模型放得進視訊記憶體、延遲目標也達得到，就不用它。上下文並行把長序列切到多張卡上，實測端到端比資料並行慢至多 5%，還會讓專家的負載更不均衡，也不用。專家並行度也不是越大越好：decode 的 $E$ 超過 32 左右，收益就停住了。因為此時瓶頸已經不在讀權重上，再擴大 $E$ 只會多出通訊和等待；同一個超節點裡若有幾個任務共用 NVLink，還會互相拖慢，讓一個任務獨佔整個超節點的專家並行組，就能避開這種干擾。
+
+專家分得越散，各卡忙閒不均的影響就越大。V4.1 用專家負載均衡（EPLB）來應對：每張卡除了自己負責的專家，再放幾份熱門專家的副本；系統統計最近 $N$ 步裡各專家的負載，每 $M$ 步據此重新分配一次，專家權重透過 NVLink 在組內各卡之間搬運。兩個階段的參數不同：prefill 每卡放 4 份冗餘專家，統計 100 步，每 1000 步重新分配；decode 每卡放 1 份（EP64 時折算為每卡 7 個專家），統計 1000 步，每 10000 步重新分配。均衡程度用最忙的卡與平均值之比 $moe\_lb$ 衡量，實測 prefill 為 1.074（EP4DP4）與 1.045（EP2DP2），decode 為 1.090。統計視窗取得短，負載一變就能發現；重新分配做得少，搬運權重的開銷就攤薄了。一快一慢兩個時間尺度分開，是這套機制的關鍵。[^deepinfer]
+
+把專家並行度的選擇與第 9.2 節的階段配比合起來看，V4.1 最小的高效部署單元是 64 卡 prefill 加 64 卡 decode；1 個 prefill 實例加 1 個 decode 實例能跑起來，但效率低。回頭看，這個案例講的是同一件事的兩面：每一步要搬多少權重、每個專家一次能算多少 token。Decode 用大 $E$ 把每步要搬的權重切小，prefill 用小 $E$ 保住每個專家的批量，各自把自己的短板補上。
+
 ## 9.5 KV 的分佈、共享與請求路由
 
 ### 9.5.1 快取標識、共享範圍與可用狀態
@@ -918,6 +930,8 @@ $$
 [^ep-scale]: [EP 規模與最忙卡負載的固定輸入](https://github.com/bojieli/ai-infra-book/blob/main/calculations/scenarios/ep-scale-skew-example.json)、[計算指令碼](https://github.com/bojieli/ai-infra-book/blob/main/calculations/ep_scale_skew.py)、[復算結果](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/ep-scale-skew-book.md)。熱點情形為精確分數，隨機情形固定隨機種子；只統計有效行數，不含 padding、權重讀取與通訊。DeepSeek decode 部署的 EP144、32 個冗餘專家與每卡 2 個路由專家見 [DeepSeek-V3/R1 推理系統工程報告](https://github.com/bojieli/ai-infra-book/blob/main/references/files/documents/deepseek-serving-report.md)。
 
 [^ep-papers]: Zhu 等，[MegaScale-Infer](https://github.com/bojieli/ai-infra-book/blob/main/references/outline-checks/2026-09-07/execution-feedback/megascale-infer.pdf)，arXiv:2504.02263v1，§6 的 Load balance、§7.1–7.2 的實驗條件與吞吐；[CRAFT](https://github.com/bojieli/ai-infra-book/blob/main/references/proceedings/MLSys/2026/papers/mlsys2026-3a7f9e485845dac27423375c934cb4db.pdf)，MLSys 2026，摘要、§3–5；[Demystifying the Mixture of Experts Serving Tax](https://github.com/bojieli/ai-infra-book/blob/main/references/proceedings/MLSys/2026/papers/mlsys2026-42a452cbafa9dd64e9ba4aa95cc1ef21.pdf)，MLSys 2026，§3–5。原文摘取、閱讀範圍與數字適用條件見[本次研究記錄](https://github.com/bojieli/ai-infra-book/blob/main/research/ub-ep-integration-2026-09-10/README.md)。
+
+[^deepinfer]: [DeepInfer](https://github.com/deepseek-ai/DeepInfer)（Apache-2.0，commit `a679bb8`）的 [V4.1 Flash 推理部署 Q&A](https://github.com/bojieli/ai-infra-book/blob/main/references/files/documents/deepinfer-v41-qa.md)，Inference system overview、Expert-parallel load balancing 與 Kernel implementation 三節給出並行度的選擇依據、CP／TP 被實測否決的原因、EP>32 後收益停滯的解釋，以及 EPLB 的冗餘專家、統計窗與重排週期；$moe\_lb$ 定義為最忙卡負載與平均值之比。變長驗證的複算見[配套練習](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/dspark-verification-book.md)，SWA 有界重放的保留長度與狀態佔用見[配套計算](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/swa-replay-bounds-book.md)。
 
 ## 本章小結
 
