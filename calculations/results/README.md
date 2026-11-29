@@ -1483,6 +1483,7 @@ SM 占用率、延迟隐藏与 MMA 指令数：
 
 - [straggler-max-sigma-2pct](straggler-max-sigma-2pct.md)
 - [straggler-max-sigma-5pct](straggler-max-sigma-5pct.md)
+- [xing4-training-book](xing4-training-book.md)（批量与 GAS、1F1B 气泡、HSDP 张量分组、深宽参数量、跨层索引、主机延迟放大，第 4.6.2、10.3.2、10.4.5 节）
 
 V4.1 生产推理系统练习（DeepInfer）：
 
