@@ -55,7 +55,8 @@ def hsdp_matrix_accounting(case):
         raise ValueError('shard_degree and replica_degree must be positive')
     weight = case['shape'][0] * case['shape'][1] * case['weight_bytes']
     gradient = case['shape'][0] * case['shape'][1] * case['gradient_bytes']
-    # Ring AllGather/ReduceScatter/AllReduce: each rank sends (group-1)/group of the payload.
+    # Ring AllGather and ReduceScatter each send (group-1)/group of the payload per rank.
+    # Ring AllReduce uses both phases.
     gathers = case['weight_gathers_per_step']
     intra_allgather = gathers * (s - 1) / s * weight
     intra_reducescatter = (s - 1) / s * gradient
@@ -99,6 +100,7 @@ def depth_width(dw):
         'dense_layers_assumed': dense,
         'baseline_moe_layers': moe_layers(base), 'wide_moe_layers': moe_layers(wide),
         'layers_ratio': wide['layers'] / base['layers'],
+        'moe_layers_ratio': moe_layers(wide) / moe_layers(base),
         'routed_params_baseline': routed_params(base), 'routed_params_wide': routed_params(wide),
         'routed_params_ratio': routed_params(wide) / routed_params(base),
         'routed_active_mac_baseline': active_macs(base),
@@ -154,6 +156,7 @@ def render(s, r):
     for x in r['batch_accounting']:
         lines.append(f"| {x['name']} | {x['devices']} | {x['data_parallel']} | {x['micro_batch_size']} | {x['gas']:g} | {x['sequences_per_dp_rank']:g} |")
     b = r['bubble_1f1b_example']
+    baseline, wide = s['depth_width']['configurations']
     lines += ['', '## 1F1B 气泡', '',
               '| 项 | 值 |', '|---|---:|',
               f"| 阶段数 $p$ | {b['stages']} |",
@@ -172,8 +175,9 @@ def render(s, r):
               f"| 每 rank 超节点内发送合计 | {r['hsdp_matrix']['ring_send_intra_bytes_total']/2**20:.1f} |",
               f"| 每 rank 跨副本 AllReduce 发送 | {r['hsdp_matrix']['ring_send_inter_allreduce_bytes']/2**20:.1f} |",
               '', '## 深度—宽度：参数量与矩阵工作', '',
-              '| 项 | 60 层 | 45 层 | 45 / 60 |', '|---|---:|---:|---:|',
-              f"| MoE 层数 | {r['depth_width']['baseline_moe_layers']} | {r['depth_width']['wide_moe_layers']} | {r['depth_width']['layers_ratio']:.3f}× |",
+              f"| 项 | {baseline['layers']} 层方案 | {wide['layers']} 层方案 | 后者 / 前者 |", '|---|---:|---:|---:|',
+              f"| 总层数 | {baseline['layers']} | {wide['layers']} | {r['depth_width']['layers_ratio']:.3f}× |",
+              f"| MoE 层数 | {r['depth_width']['baseline_moe_layers']} | {r['depth_width']['wide_moe_layers']} | {r['depth_width']['moe_layers_ratio']:.3f}× |",
               f"| 路由专家参数 | {r['depth_width']['routed_params_baseline']/1e9:.1f} B | {r['depth_width']['routed_params_wide']/1e9:.1f} B | {r['depth_width']['routed_params_ratio']:.4f}× |",
               f"| 每 token 路由专家 GFLOPs | {r['depth_width']['routed_active_mac_baseline']*6/1e9:.2f} | {r['depth_width']['routed_active_mac_wide']*6/1e9:.2f} | {r['depth_width']['routed_active_mac_ratio']:.4f}× |",
               f"| 每 token 路由＋共享专家 MAC | 基线 | | {r['depth_width']['incl_shared_active_mac_ratio']:.4f}× |",
