@@ -65,19 +65,19 @@ def draw(here,data):
             if len(node['ids'])==1:text(a,x,y+.09,f'輪 {node["ids"][0]+1}',11,ha='center')
         text(a,.04,.95,"前四輪：從共同 206 個 token 開始",14);text(a,.5,.03,"邊上數字：新增 token 數",11,ha='center');save(f,'6-prefix')
         f,a=plot(3.8);v=np.array(d['adjacent_lcp']);a.bar(range(1,13),v,color=COL['blue'],label="與上一輪共同字首");a.bar(range(1,13),np.array(d['input_lengths'])-v,bottom=v,color=COL['orange'],label="其餘輸入");a.set(xlabel="輸入輪次",ylabel="token 數",xticks=[1,3,6,9,12]);a.legend(frameon=False);save(f,'prefix-lengths')
-        # 圖 8-19：從最近遞推快照恢復。軸為累計 token 數（0→10752）；標記按 token 數成比例放置；重算段用橙色箭頭從 8192 精確指向 10752。
-        f,a=canvas(3.8);text(a,.04,.94,'文字匹配到 10752，狀態從 8192 恢復',13)
+        # Figure 8-19: restoring from the most recent recurrent snapshot. The axis shows cumulative token counts (0→10752); markers sit in proportion to token counts; the recompute span is drawn as an orange arrow pointing exactly from 8192 to 10752.
+        f,a=canvas(3.8);text(a,.04,.94,"文字匹配到 10752，狀態從 8192 恢復",13)
         Y,X0,X1,T1=.42,.10,.885,10752;X=lambda t:X0+(X1-X0)*t/T1
         a.plot([X0,X1],[Y,Y],color='#777777',lw=1.5)
         a.plot([X0,X0],[Y,Y+.03],color=COL['line'],lw=.9);text(a,X0,Y-.09,'0',11,ha='center')
         LAB={'blue':'#2C6E9E','green':'#2F7D5B','orange':'#A96A23'}
-        for t,label,c in [(4096,'快照','blue'),(8192,'最近快照','green'),(10752,'匹配末端','orange')]:
+        for t,label,c in [(4096,"快照",'blue'),(8192,"最近快照",'green'),(10752,"匹配末端",'orange')]:
             xt=X(t);w=.09 if t<10752 else .10
             a.plot([xt,xt],[Y,Y+.035],color=COL['line'],lw=.8)
             box(a,xt-w/2,Y+.045,w,.10,str(t),c,11)
             text(a,xt,Y+.19,label,11,ha='center',color=LAB[c])
         a.add_patch(FancyArrowPatch((X(8192),Y),(X(10752),Y),arrowstyle='-|>',mutation_scale=13,linewidth=3.2,color='#bc722b',shrinkA=0,shrinkB=0))
-        xc=(X(8192)+X(10752))/2;a.plot([xc,xc],[Y-.02,Y-.10],color='#777777',lw=.9);text(a,xc,Y-.16,'重算 2560 個 token',12,ha='center')
+        xc=(X(8192)+X(10752))/2;a.plot([xc,xc],[Y-.02,Y-.10],color='#777777',lw=.9);text(a,xc,Y-.16,"重算 2560 個 token",12,ha='center')
         save(f,'prefix-restore')
         f,a=canvas(4.1)
         for row in range(2):
