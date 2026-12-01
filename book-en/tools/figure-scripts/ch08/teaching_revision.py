@@ -2,6 +2,7 @@
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
+from matplotlib.patches import FancyArrowPatch
 from figure_style import COL,STYLE,canvas,plot,text,box,arrow,Exporter
 
 def draw(here,data):
@@ -64,9 +65,20 @@ def draw(here,data):
             if len(node['ids'])==1:text(a,x,y+.09,f'round {node["ids"][0]+1}',11,ha='center')
         text(a,.04,.95,"First four rounds: start from 206 shared tokens",14);text(a,.5,.03,"Edge labels: new token count",11,ha='center');save(f,'6-prefix')
         f,a=plot(3.8);v=np.array(d['adjacent_lcp']);a.bar(range(1,13),v,color=COL['blue'],label="shared prefix with previous round");a.bar(range(1,13),np.array(d['input_lengths'])-v,bottom=v,color=COL['orange'],label="remaining input");a.set(xlabel="Input round",ylabel="token count",xticks=[1,3,6,9,12]);a.legend(frameon=False);save(f,'prefix-lengths')
-        f,a=canvas(3.8);text(a,.04,.94,"Text matches to 10752, state restored from 8192",13);a.plot([.05,.95],[.48,.48],color='#777777')
-        for x,label,c in [(.10,"4096\nsnapshot",'blue'),(.48,"8192\nlatest snapshot",'green'),(.85,"10752\nmatch end",'orange')]:box(a,x-.07,.39,.17,.22,label,c,11)
-        arrow(a,(.57,.49),(.77,.49));text(a,.68,.22,"Recompute 2560 tokens",12,ha='center');save(f,'prefix-restore')
+        # Figure 8-19: restoring from the most recent recurrent snapshot. The axis shows cumulative token counts (0→10752); markers sit in proportion to token counts; the recompute span is drawn as an orange arrow pointing exactly from 8192 to 10752.
+        f,a=canvas(3.8);text(a,.04,.94,"Text matches to 10752, state restored from 8192",13)
+        Y,X0,X1,T1=.42,.10,.885,10752;X=lambda t:X0+(X1-X0)*t/T1
+        a.plot([X0,X1],[Y,Y],color='#777777',lw=1.5)
+        a.plot([X0,X0],[Y,Y+.03],color=COL['line'],lw=.9);text(a,X0,Y-.09,'0',11,ha='center')
+        LAB={'blue':'#2C6E9E','green':'#2F7D5B','orange':'#A96A23'}
+        for t,label,c in [(4096,"snapshot",'blue'),(8192,"latest snapshot",'green'),(10752,"match end",'orange')]:
+            xt=X(t);w=.09 if t<10752 else .10
+            a.plot([xt,xt],[Y,Y+.035],color=COL['line'],lw=.8)
+            box(a,xt-w/2,Y+.045,w,.10,str(t),c,11)
+            text(a,xt,Y+.19,label,11,ha='center',color=LAB[c])
+        a.add_patch(FancyArrowPatch((X(8192),Y),(X(10752),Y),arrowstyle='-|>',mutation_scale=13,linewidth=3.2,color='#bc722b',shrinkA=0,shrinkB=0))
+        xc=(X(8192)+X(10752))/2;a.plot([xc,xc],[Y-.02,Y-.10],color='#777777',lw=.9);text(a,xc,Y-.16,"Recompute 2560 tokens",12,ha='center')
+        save(f,'prefix-restore')
         f,a=canvas(4.1)
         for row in range(2):
             y=.63-row*.40
