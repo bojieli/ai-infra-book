@@ -42,6 +42,16 @@ class DsparkVerificationTest(unittest.TestCase):
         # Best row dominates all others on effective throughput.
         self.assertEqual(sp['best_k'], max(sp['rows'], key=lambda x: x['effective_tokens_per_us'])['k'])
 
+    def test_throughput_counts_target_token_in_each_round(self):
+        selection = self.r['select_prefix']
+        for row in selection['rows']:
+            expected_output = 1 + row['expected_accepted']
+            self.assertAlmostEqual(row['expected_output'], expected_output)
+            self.assertAlmostEqual(row['effective_tokens_per_us'],
+                                   expected_output / row['step_time_us'])
+        self.assertEqual(selection['best_k'], 4)
+        self.assertAlmostEqual(selection['dynamic_vs_fixed_gain'], 0.040102504, places=7)
+
     def test_select_prefix_moves_with_cost(self):
         conf = self.s['prefix_selection']['confidences']
         # Cheap verification makes the weak tail worth keeping.

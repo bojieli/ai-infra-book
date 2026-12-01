@@ -47,6 +47,11 @@ class Xing4ExercisesTest(unittest.TestCase):
         self.assertGreater(d['routed_active_mac_ratio'], 1.3)
         self.assertLess(d['incl_shared_active_mac_ratio'], d['routed_active_mac_ratio'])
 
+    def test_depth_width_table_uses_moe_layer_ratio(self):
+        markdown = module.render(self.s, self.r)
+        self.assertIn('| MoE 层数 | 58 | 43 | 0.741× |', markdown)
+        self.assertIn('| 总层数 | 60 | 45 | 0.750× |', markdown)
+
     def test_index_reuse(self):
         i = self.r['index_reuse']
         self.assertEqual(i['build_layers'][0], 0)

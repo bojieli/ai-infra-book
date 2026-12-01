@@ -357,9 +357,9 @@ $$
 
 *圖 8-21：編碼器的三條字首恢復路徑與共同的解碼器重放。快取命中狀態中的 SWA 專指編碼器；所有路徑在 prefill 中仍構建解碼器 SWA，再開始生成。箭頭表示執行先後，框大小不代表耗時。*
 
-重放只看最後一段固定長度的字尾；這段要留多長，有一個下限。SWA 的視窗為 $w$，每個位置只看得見最近 $w$ 個 token；但生成時若用了投機解碼，驗證失敗就要退回重算，最遠退回草稿長度加一，$nextn=5$ 時最多退 6 個 token（$b=6$）。留下的字尾因此至少要有 $w+b=134$ 個 token，才能保證退回來以後要看的視窗都還在；V4.1 預設留 140 個，比下限多 6 個。另一處餘量在狀態槽：decode 階段每湊滿 128 個 token，就把視窗狀態複製一份到視訊記憶體裡備用；複製的時機最多會晚 5 個 token，槽位在視窗之外多留 6 個位置來容納。按視窗 128 加回退 6 共 134 個 token 計，每條請求的 SWA 狀態佔 $20\times134$ 個 token，MXFP8 格式下每個 token 528 B，一條請求合計 1,415,040 B。一次能複用的字首長度最多是 $L-134$：先查全域 KV，得到一個 128 倍數的長度 $L_1$；再查 SWA 在不在，若 $L_1$ 前面那 128 個 token 的範圍內有，就複用到 $L_1$，否則少複用 128 個 token，把退回的部分重算一遍。[^deepinfer-swa]
+DeepInfer 會保留一段字尾，以便在回退後重放滑動視窗注意力（SWA）的狀態。SWA 的視窗為 $w$，每個位置只看得見最近 $w$ 個 token；但生成時若用了投機解碼，驗證失敗就要退回重算，最遠退回草稿長度加一，$nextn=5$ 時最多退 6 個 token（$b=6$）。留下的字尾因此至少要有 $w+b=134$ 個 token，才能保證退回來以後要看的視窗都還在；V4.1 預設留 140 個，比下限多 6 個。另一處餘量在狀態槽：decode 階段每湊滿 128 個 token，就把視窗狀態複製一份到視訊記憶體裡備用；複製的時機最多會晚 5 個 token，槽位在視窗之外多留 6 個位置來容納。按視窗 128 加回退 6 共 134 個 token 計，每條請求的 SWA 狀態佔 $20\times134$ 個 token，MXFP8 格式下每個 token 528 B，一條請求合計 1,415,040 B。一次能複用的字首長度最多是 $\max(0,L-134)$：先查全域 KV，得到一個 128 倍數的長度 $L_1$；再查 SWA 在不在，若 $L_1$ 前面那 128 個 token 的範圍內有，就複用到 $L_1$，否則將複用長度減為 $\max(0,L_1-128)$，把退回的部分重算一遍。[^deepinfer-swa]
 
-只要留夠這段字尾，重放要重算的量就是固定的：上下文再長，也只是重算最後 128 個 token。作為對比，如果不做近似、精確重建解碼器的 SWA，就要把最後 2,560 個 token 重新過一遍 20 層解碼器，共 $2560\times20=51{,}200$ 個 token·層的計算；重放只算 $128\times20=2{,}560$ 個，相差 20 倍。留夠 134 個 token，退到哪裡都能湊出完整的視窗；代價是重放起點以前的歷史被丟掉了，這正是上文說過的誤差來源——那些視窗之外的區域性依賴。
+有界重放最多重算最後 128 個 token。填滿視窗後，重放的 token 數固定為 128，與上下文長度、解碼層數都無關；按 token·層計的工作量隨解碼層數線性成長。作為對比，如果不做近似、精確重建解碼器的 SWA，就要把最後 2,560 個 token 重新過一遍 20 層解碼器，共 $2560\times20=51{,}200$ 個 token·層的計算；重放只算 $128\times20=2{,}560$ 個，相差 20 倍。留夠 134 個 token，退到哪裡都能湊出完整的視窗；代價是重放起點以前的歷史被丟掉了，近似誤差就來自視窗之外的區域性依賴。
 
 
 
@@ -613,7 +613,7 @@ $$
 
 在 Open-PerfectBlend 資料集、EP64/DP64 配置的對照中，按把握決定長度後，每輪實際驗證的草稿從 5.00 個降到 3.2–4.4 個，驗證計算省了約 30%，而每輪實際被接受的輸出基本沒變（3.29 對 3.20）。按同一配置的基準資料折算，每卡約 60 條請求的生產併發點上吞吐提高 5.4%，每卡 48–72 條請求時提高 4%–7%。但每卡只有 16 條請求時，吞吐反而低 1.5%：請求少的時候驗證並不缺計算時間，省不下多少，草稿被接受得又略少，反而更慢。請求越多越划算，每卡 96 條時提高 11%。每輪驗證得短，還能減輕第 8.5.4 節說的填充浪費：驗證的位置少了，補齊到預設形狀時空出來的行也少了。不過每輪驗證多長是變的，計算的形狀也就每輪不同，第 8.2.5 節的確定性取樣因此要求把這一功能關掉。
 
-> **練習 8-8 · 推導：每輪驗證幾個草稿最划算。** 取逐 draft token 接受率 $(0.98, 0.95, 0.88, 0.72, 0.5)$，驗證 $k$ 個 token 的一輪耗時為 $t(k)=200+40k\ \mu s$。對每個 $k$ 算平均輸出 token 數 $E[N_k]$ 和平均每微秒得到的輸出數 $E[N_k]/t(k)$，找出最划算的驗證長度，與固定驗證 5 個比較，再用第 8.5.4 節的判準解釋。然後用配套的 DSpark 計算複算公開表格：先算平均每個驗證 token 換來多少輸出（接受長度 ÷ 驗證長度），比較變長與固定驗證 5 個的差別；再用線性插值找出吞吐由降轉升的併發度，說明請求少時為什麼不該用變長驗證。固定輸入見 dspark-verification 場景檔案。
+> **練習 8-8 · 推導：每輪驗證幾個草稿最划算。** 取逐 draft token 接受率 $(0.98, 0.95, 0.88, 0.72, 0.5)$，驗證 $k$ 個 token 的一輪耗時為 $t(k)=200+40k\ \mu s$。對每個 $k$ 算出平均接受的草稿 token 數 $E(k)$。目標模型每輪另給一個修正或獎勵 token，因此平均每微秒輸出 $(1+E(k))/t(k)$ 個 token。找出最划算的驗證長度，與固定驗證 5 個比較，再用第 8.5.4 節的判準解釋。然後用配套的 DSpark 計算複算公開表格：先算草稿接受比（接受的草稿長度 ÷ 驗證的草稿長度），比較變長與固定驗證 5 個的差別；再用線性插值找出吞吐由降轉升的併發度，說明請求少時為什麼不該用變長驗證。驗算時，$k=4$ 的平均每微秒輸出應比固定驗證 5 個多 4.01%。固定輸入見 dspark-verification 場景檔案。
 
 
 
@@ -809,7 +809,7 @@ $$
 
 [^deepinfer-det]: [DeepInfer](https://github.com/deepseek-ai/DeepInfer)（Apache-2.0，commit `a679bb8`）README 的 Batch-invariant inference 與 Deterministic sampling 條目：批不變模式啟用 DeepGEMM／TileKernels 的確定性演算法與批不變注意力；確定性取樣還需關閉變長投機驗證並為每序列固定 `seq_seed`，兩者目前為 NVIDIA 平台能力。批組成不變性的回歸測試為 `tests/models/test_batch_invariant.py`（同提示單獨執行與湊成一批執行逐位比對）。
 
-[^deepinfer-swa]: [DeepInfer V4.1 Flash 推理部署 Q&A](https://github.com/bojieli/ai-infra-book/blob/main/references/files/documents/deepinfer-v41-qa.md)的 SWA KV cache 與 KV cache hits and recomputation 兩節：每序列 $20\times134\times528$ B $=1{,}415{,}040$ B 的儲存口徑、$L-134$ 的複用上限與回退一塊的規則、2,560 token 的精確重建口徑；$KEEP\_TOKENS=140$ 為 README 的預設值。[保留長度與狀態佔用的配套計算](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/swa-replay-bounds-book.md)。
+[^deepinfer-swa]: [DeepInfer V4.1 Flash 推理部署 Q&A](https://github.com/bojieli/ai-infra-book/blob/main/references/files/documents/deepinfer-v41-qa.md)的 SWA KV cache 與 KV cache hits and recomputation 兩節：每序列 $20\times134\times528$ B $=1{,}415{,}040$ B 的儲存口徑、$\max(0,L-134)$ 的複用上限與回退一塊的規則、2,560 token 的精確重建口徑；$KEEP\_TOKENS=140$ 為 README 的預設值。[保留長度與狀態佔用的配套計算](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/swa-replay-bounds-book.md)。
 
 [^deepinfer-dspark]: [DeepInfer V4.1 Flash 推理部署 Q&A](https://github.com/bojieli/ai-infra-book/blob/main/references/files/documents/deepinfer-v41-qa.md)的 Speculative decoding 一節：逐 token 單獨估計接受率、再逐個相乘得到整段通過機率的口徑見 `csrc/engine/scheduler.hpp`，表格為 Open-PerfectBlend、EP64/DP64 的報告值。[期望接受、驗證長度選擇與表格複算](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/dspark-verification-book.md)。
 

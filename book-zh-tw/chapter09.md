@@ -496,7 +496,7 @@ DeepSeek V4.1 的生產推理系統把視覺編碼、prefill、decode 分成三�
 
 Decode 每一步只為批內的 $B$ 條請求各生成一個 token，時間主要花在把專家權重從視訊記憶體讀進來。設路由專家的權重共 $W$，專家並行度為 $E$，每張卡只儲存其中的 $W/E$；每走一步，卡上的專家權重至少要讀一遍，所以每步要搬的位元組數隨 $E$ 增大而減小，讀一個位元組所做的計算則隨之增加。$E$ 大到一定程度，decode 就從「來不及讀權重」變成「算力不夠用」，瓶頸從記憶體頻寬換到算力。因此 decode 把 $E$ 取到硬體允許的最大值，V4.1 的 decode 用 EP64–128。Prefill 一次要處理成千上萬個新 token，每個專家都分到很多 token，一份權重被大量計算反覆使用，讀權重的時間佔比很小；這時再提高 $E$，只是把同一批 token 拆給更多的卡，卡與卡之間來回傳送 token 的流量增加了，專家忙閒不均的問題反而更突出。因此 prefill 取視訊記憶體放得下的最小 $E$，V4.1 的 prefill 用 EP2–8。
 
-這兩種並行方式要不要用，同樣是測出來的。張量並行每層都要在卡間來回彙總結果，通訊開銷高；只要模型放得進視訊記憶體、延遲目標也達得到，就不用它。上下文並行把長序列切到多張卡上，實測端到端比資料並行慢至多 5%，還會讓專家的負載更不均衡，也不用。專家並行度也不是越大越好：decode 的 $E$ 超過 32 左右，收益就停住了。因為此時瓶頸已經不在讀權重上，再擴大 $E$ 只會多出通訊和等待；同一個超節點裡若有幾個任務共用 NVLink，還會互相拖慢，讓一個任務獨佔整個超節點的專家並行組，就能避開這種干擾。
+DeepInfer 透過實測決定是否採用張量並行與上下文並行。張量並行每層都要在卡間來回彙總結果，通訊開銷高；只要模型放得進視訊記憶體、延遲目標也達得到，就不用它。上下文並行把長序列切到多張卡上，實測端到端比資料並行慢至多 5%，還會讓專家的負載更不均衡，也不用。DeepInfer 的問答指出，decode 階段的 Mega MoE 在 $E$ 超過約 32 後，效能可能不再提升。[^deepinfer]當讀取權重不再是瓶頸，進一步提高 $E$ 會增加通訊與同步開銷。同一個超節點裡若有幾個任務共用 NVLink，還會互相拖慢，讓一個任務獨佔整個超節點的專家並行組，就能避開這種干擾。
 
 專家分得越散，各卡忙閒不均的影響就越大。V4.1 用專家負載均衡（EPLB）來應對：每張卡除了自己負責的專家，再放幾份熱門專家的副本；系統統計最近 $N$ 步裡各專家的負載，每 $M$ 步據此重新分配一次，專家權重透過 NVLink 在組內各卡之間搬運。兩個階段的參數不同：prefill 每卡放 4 份冗餘專家，統計 100 步，每 1000 步重新分配；decode 每卡放 1 份（EP64 時折算為每卡 7 個專家），統計 1000 步，每 10000 步重新分配。均衡程度用最忙的卡與平均值之比 $moe\_lb$ 衡量，實測 prefill 為 1.074（EP4DP4）與 1.045（EP2DP2），decode 為 1.090。統計視窗取得短，負載一變就能發現；重新分配做得少，搬運權重的開銷就攤薄了。一快一慢兩個時間尺度分開，是這套機制的關鍵。[^deepinfer]
 
@@ -931,7 +931,7 @@ $$
 
 [^ep-papers]: Zhu 等，[MegaScale-Infer](https://github.com/bojieli/ai-infra-book/blob/main/references/outline-checks/2026-09-07/execution-feedback/megascale-infer.pdf)，arXiv:2504.02263v1，§6 的 Load balance、§7.1–7.2 的實驗條件與吞吐；[CRAFT](https://github.com/bojieli/ai-infra-book/blob/main/references/proceedings/MLSys/2026/papers/mlsys2026-3a7f9e485845dac27423375c934cb4db.pdf)，MLSys 2026，摘要、§3–5；[Demystifying the Mixture of Experts Serving Tax](https://github.com/bojieli/ai-infra-book/blob/main/references/proceedings/MLSys/2026/papers/mlsys2026-42a452cbafa9dd64e9ba4aa95cc1ef21.pdf)，MLSys 2026，§3–5。原文摘取、閱讀範圍與數字適用條件見[本次研究記錄](https://github.com/bojieli/ai-infra-book/blob/main/research/ub-ep-integration-2026-09-10/README.md)。
 
-[^deepinfer]: [DeepInfer](https://github.com/deepseek-ai/DeepInfer)（Apache-2.0，commit `a679bb8`）的 [V4.1 Flash 推理部署 Q&A](https://github.com/bojieli/ai-infra-book/blob/main/references/files/documents/deepinfer-v41-qa.md)，Inference system overview、Expert-parallel load balancing 與 Kernel implementation 三節給出並行度的選擇依據、CP／TP 被實測否決的原因、EP>32 後收益停滯的解釋，以及 EPLB 的冗餘專家、統計窗與重排週期；$moe\_lb$ 定義為最忙卡負載與平均值之比。變長驗證的複算見[配套練習](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/dspark-verification-book.md)，SWA 有界重放的保留長度與狀態佔用見[配套計算](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/swa-replay-bounds-book.md)。
+[^deepinfer]: [DeepInfer](https://github.com/deepseek-ai/DeepInfer)（Apache-2.0，commit `a679bb8`）的 [V4.1 Flash 推理部署 Q&A](https://github.com/bojieli/ai-infra-book/blob/main/references/files/documents/deepinfer-v41-qa.md)，Inference system overview、Expert-parallel load balancing 與 Kernel implementation 三節給出並行度的選擇依據、CP／TP 被實測否決的原因、decode 階段的 Mega MoE 在 EP>32 後效能可能不再提升的原因，以及 EPLB 的冗餘專家、統計窗與重排週期；$moe\_lb$ 定義為最忙卡負載與平均值之比。變長驗證的複算見[配套練習](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/dspark-verification-book.md)，SWA 有界重放的保留長度與狀態佔用見[配套計算](https://github.com/bojieli/ai-infra-book/blob/main/calculations/results/swa-replay-bounds-book.md)。
 
 ## 本章小結
 

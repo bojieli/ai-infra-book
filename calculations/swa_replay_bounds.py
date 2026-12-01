@@ -2,11 +2,10 @@
 """SWA 有界重放练习：保留后缀的下限、状态占用、可复用前缀的判定，以及相对精确重建的节省。
 
 每个数量都由场景文件里的显式输入算出。口径来自 DeepInfer 的 V4.1 部署 Q&A：
-保留后缀须覆盖 SWA 窗口加最大回退；可复用前缀最长为 L -（窗口 + 回退）；状态按 128 个 token 一份存储。
+保留后缀须覆盖 SWA 窗口加最大回退；可复用前缀最长为 max(0, L -（窗口 + 回退）)；状态按 128 个 token 一份存储。
 """
 import argparse
 import json
-import math
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,17 +53,17 @@ def state_cache_accounting(sc):
 
 
 def hit_length_policy(hp, ret):
-    """可复用前缀的判定：上限 L -（窗口+回退），块 KV 给 L1（128 的倍数），SWA 决定是否回退一块。"""
+    """可复用前缀的判定：上限 max(0, L -（窗口+回退）)，块 KV 命中向下对齐，SWA 未命中时至多回退一块。"""
     window = ret['window_size']
     backtracking = max(ret['max_backtracking'], ret['nextn_draft'] + 1)
     cap = window + backtracking
     block = hp['block_size']
     rows = []
     for L in hp['input_lengths']:
-        max_hit = L - cap
-        l1 = min(math.floor(L / block) * block, math.floor(max_hit / block) * block)
+        max_hit = max(0, L - cap)
+        l1 = (max_hit // block) * block
         for swa in (True, False):
-            hit = l1 if swa else l1 - block
+            hit = l1 if swa else max(0, l1 - block)
             rows.append({'input_length': L, 'max_hit': max_hit, 'block_hit_l1': l1,
                          'swa_present': swa, 'final_hit': hit,
                          'recompute_suffix': L - hit})
@@ -72,7 +71,7 @@ def hit_length_policy(hp, ret):
 
 
 def replay_savings(rs):
-    """有界重放相对全量重建的节省：只重算固定后缀，代价与上下文长度、层数无关。"""
+    """有界重放相对全量重建的节省：固定后缀长度时，token·层工作量与解码层数成正比。"""
     full = rs['decoder_reconstruct_tokens']
     bounded = rs['bounded_replay_tokens']
     layers = rs['decoder_layers']
@@ -96,7 +95,6 @@ def evaluate(s):
 
 
 def render(s, r):
-    pct = lambda x: f'{x*100:.2f}%'
     rb = r['retention_bound']
     lines = ['# SWA 有界重放：保留长度、状态占用与可复用的前缀', '',
              '运行：`python3 calculations/swa_replay_bounds.py`。输入见[固定场景](../scenarios/swa-replay-bounds.json)。', '',
@@ -124,9 +122,9 @@ def render(s, r):
         lines.append(f"| {row['concurrent_sequences']:,} | {row['state_bytes']:,} | {row['state_GiB']:.1f} |")
     hp = r['hit_policy']
     lines += ['', '## 能复用多长的前缀', '',
-              f"可复用的前缀最长 $L-{hp['hit_cap_tokens']}$（$L$ 减去窗口与回退），按 {hp['block_size']} 个 token 一块计算："
-              f"全局 KV 先给出 $L_1$（128 的倍数）；SWA 在 $[L_1-128, L_1]$ 内有则用 $L_1$，"
-              '否则少用一块 $L_1-128$，退回的部分重算。', '',
+              f"可复用的前缀最长 $\\max(0,L-{hp['hit_cap_tokens']})$，按 {hp['block_size']} 个 token 一块计算。"
+              f"全局 KV 给出按块对齐的 $L_1$。若在 $[L_1-{hp['block_size']},L_1]$ 内命中 SWA，则用 $L_1$，"
+              '未命中则回退一个块，但不低于 0。退回的部分重算。', '',
               '| 输入 $L$ | 上限 | $L_1$ | SWA | 可复用 | 需重算后缀 |', '|---:|---:|---:|:---:|---:|---:|']
     for row in hp['rows']:
         lines.append(f"| {row['input_length']:,} | {row['max_hit']:,} | {row['block_hit_l1']:,} | "
@@ -139,7 +137,8 @@ def render(s, r):
               f"| 全量重建 | {rs['full_token_layer_passes']:,} |",
               f"| 有界重放 | {rs['bounded_token_layer_passes']:,} |",
               f"| 节省比 | {rs['savings_ratio']:.1f}× |",
-              '', '重放要重算的量不随上下文长度和层数变化。留够保留后缀，退到哪里都能凑出完整的窗口；'
+              '', '上下文足够长时，重放的 token 数固定为后缀长度；按 token·层计，工作量随解码层数线性增长。'
+                  '留够保留后缀，退到哪里都能凑出完整的窗口；'
                   '被丢掉的是重放起点以前的历史，近似误差就来自这些窗口之外的局部依赖。']
     return '\n'.join(lines) + '\n'
 

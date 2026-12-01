@@ -42,9 +42,9 @@ def expected_accepted(confidences):
 
 
 def select_prefix(confidences, verify_base_us, verify_per_token_us):
-    """在逐 token 验证开销下选择验证长度 k，使平均每微秒得到的输出 E(k)/t(k) 最大。
+    """在逐 token 验证开销下选择验证长度 k，使平均每微秒得到的输出 (1 + E(k))/t(k) 最大。
 
-    t(k) = verify_base_us + k * verify_per_token_us 是验证 k 个 token 的一轮耗时。
+    t(k) = verify_base_us + k * verify_per_token_us 是验证 k 个 token 的一轮耗时。E(k) 是期望接受的草稿数，目标模型每轮另给一个纠正或奖励 token。
     草稿末尾的 token 接受率太低，平均能得到的抵不过验证它的开销，就不该放进这一轮——
     这正是按把握决定验证长度的核心。
     """
@@ -56,8 +56,8 @@ def select_prefix(confidences, verify_base_us, verify_per_token_us):
     for k, pk in enumerate(p, start=1):
         e += pk
         t = verify_base_us + k * verify_per_token_us
-        rows.append({'k': k, 'expected_accepted': e, 'step_time_us': t,
-                     'effective_tokens_per_us': e / t})
+        rows.append({'k': k, 'expected_accepted': e, 'expected_output': 1 + e,
+                     'step_time_us': t, 'effective_tokens_per_us': (1 + e) / t})
     best = max(rows, key=lambda x: x['effective_tokens_per_us'])
     full = rows[-1]
     return {'rows': rows, 'best_k': best['k'],
@@ -68,7 +68,7 @@ def select_prefix(confidences, verify_base_us, verify_per_token_us):
 
 
 def acceptance_efficiency(accepted, verified):
-    """接受比：每验证一个 token 平均换来多少输出 token。"""
+    """接受比：每验证一个草稿 token，平均有多少草稿 token 被接受。"""
     if verified <= 0:
         raise ValueError('verified must be positive')
     return accepted / verified
@@ -136,13 +136,13 @@ def render(s, r):
                   '草稿越靠后 $p_k$ 掉得越快，多验证一个，平均能多得到的越来越少。', '',
               '## 每轮验证几个最合算', '',
               f"验证 $k$ 个的一轮耗时 $t(k)=$ {s['prefix_selection']['verify_base_us']} + $k\\times$"
-              f"{s['prefix_selection']['verify_per_token_us']} μs，平均每微秒得到的输出为 $E(k)/t(k)$。", '',
-              '| 验证长度 $k$ | $E(k)$ | $t(k)$ μs | 平均每微秒输出 token |', '|---:|---:|---:|---:|']
+              f"{s['prefix_selection']['verify_per_token_us']} μs，每轮还会生成一个纠正或奖励 token，因此平均每微秒输出为 $(1+E(k))/t(k)$。", '',
+              '| 验证长度 $k$ | $E(k)$ | 平均输出 $1+E(k)$ | $t(k)$ μs | 平均每微秒输出 token |', '|---:|---:|---:|---:|---:|']
     for row in r['select_prefix']['rows']:
-        lines.append(f"| {row['k']} | {row['expected_accepted']:.4f} | {row['step_time_us']:.0f} | {row['effective_tokens_per_us']:.6f} |")
+        lines.append(f"| {row['k']} | {row['expected_accepted']:.4f} | {row['expected_output']:.4f} | {row['step_time_us']:.0f} | {row['effective_tokens_per_us']:.6f} |")
     sp = r['select_prefix']
     lines += ['', f"最划算的验证长度是 $k^*={sp['best_k']}$，而不是固定验证全部 {sp['fixed_full_k']} 个；"
-                  f"比固定验证多得到 {pct(sp['dynamic_vs_fixed_gain'])}。"
+                  f"平均每微秒的输出比固定验证多 {pct(sp['dynamic_vs_fixed_gain'])}。"
                   '草稿末尾的几个把握太小，不值得花时间验证——这就是按把握决定长度优于固定长度的原因。', '',
               '## 公开表格：平均每个验证 token 被接受多少、吞吐变了多少', '',
               '| 并发 seqs/rank | 固定-5 接受比 | 变长接受比 | 固定-5 tok/s/rank | 变长 tok/s/rank | 吞吐变化 | 与公布一致 |',

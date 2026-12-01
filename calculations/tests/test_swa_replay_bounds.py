@@ -49,6 +49,17 @@ class SwaReplayBoundsTest(unittest.TestCase):
         self.assertEqual(rows[(2048, True)]['block_hit_l1'], 1792)
         self.assertEqual(rows[(2048, False)]['final_hit'], 1664)
 
+    def test_short_prompts_cannot_have_negative_prefix_hits(self):
+        hp = dict(self.s['hit_policy'], input_lengths=[0, 133, 134, 200, 261, 262])
+        rows = module.hit_length_policy(hp, self.s['retention'])['rows']
+        for row in rows:
+            length = row['input_length']
+            hit = 128 if length == 262 and row['swa_present'] else 0
+            with self.subTest(length=length, swa_present=row['swa_present']):
+                self.assertEqual(row['max_hit'], max(0, length - 134))
+                self.assertEqual(row['final_hit'], hit)
+                self.assertEqual(row['recompute_suffix'], length - hit)
+
     def test_replay_savings_constant(self):
         rs = self.r['replay_savings']
         self.assertEqual(rs['savings_ratio'], 2560 / 128)
